@@ -18,12 +18,13 @@ ttbulk finds the download folder you set in Product Manager (Settings →
 Download Location). It shows a plan like this and asks before it changes
 anything:
 
+## Example output
 ```
   ACTION   FOR        PRODUCT                                    VERSION  SIZE      NOTE
-  install  EZdrummer  Latin Percussion EZX                       1.5.5    735.0 MB
-  install  EZkeys     Hooks & Chords EZkeys MIDI Pack            1.1.0    426.0 KB
-  update   EZdrummer  Latin Percussion EZX Sound Library Update  1.5.8    8.6 MB    replaces 1.5.5
-  update   EZdrummer  Latin Percussion MIDI Update               1.5.7    5.1 MB    replaces 1.5.3
+  install  EZdrummer  <expansion> EZX                            1.5.5    735.0 MB
+  install  EZkeys     <expansion for EZkeys> MIDI Pack           1.1.0    426.0 KB
+  update   EZdrummer  <expansion> EZX Sound Library Update       1.5.8    8.6 MB    replaces 1.5.5
+  update   EZdrummer  <expansion> MIDI Update                    1.5.7    5.1 MB    replaces 1.5.3
 
 Content folders:
   EZdrummer  /Library/Application Support/EZDrummer  (set in /Users/Shared/Toontrack/Preferences/com.toontrack.superior.auezdrummer.plist)
@@ -88,7 +89,7 @@ involved.
 
 **Versions.** Each part of a product has its own `Aversion` file: the sound
 library (for example `EZX_Percussion/Aversion`) and its MIDI
-(`Midi/07@EZX_LATIN_PERCUSSION/Aversion`). ttbulk compares the download's
+(`Midi/07@EZX_Aversion`). ttbulk compares the download's
 version of the main part with what is installed, and skips what is current.
 MIDI packs without a version file (EZkeys MIDI) are compared file by file.
 
