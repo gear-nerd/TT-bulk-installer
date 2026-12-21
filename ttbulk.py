@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 gear-nerd. MIT license, see LICENSE.
+# Not affiliated with or endorsed by Toontrack Music AB. Toontrack, EZdrummer,
+# EZkeys and Superior Drummer are trademarks of Toontrack Music AB.
 """ttbulk: install every Toontrack download in one go (macOS).
 
 Toontrack Product Manager downloads many products at once, but each one then
@@ -15,6 +18,7 @@ import argparse
 import contextlib
 import filecmp
 import hashlib
+import json
 import os
 import plistlib
 import pwd
@@ -332,7 +336,7 @@ class CopyOp:
     rank: int = 0                # copy order: 0 data, 1 key file, 2 Aversion, 3 the final Aversion
 
 
-@dataclass
+@dataclass(eq=False)  # each download is one item, compared by identity
 class Package:
     """A library, expansion, MIDI pack or update that is installed by copying files."""
     source: Path                # the .dmg or folder in the download folder
@@ -532,7 +536,7 @@ def _find_components(pkg):
 # reading downloads: software installers (.pkg)
 
 
-@dataclass
+@dataclass(eq=False)
 class SoftwarePkg:
     """A signed macOS installer package, such as an EZkeys software update."""
     source: Path
@@ -771,8 +775,11 @@ class Planner:
         if stored and not same_path(stored, target):
             return "blocked", (f"{line_name(pkg.domain)} is set to use {stored}; installing "
                                f"to {target} would split your library")
-        if str(target).startswith("/Volumes/") and nearest_existing(target) in (Path("/Volumes"), Path("/")):
+        anchor = nearest_existing(target)
+        if str(target).startswith("/Volumes/") and anchor in (Path("/Volumes"), Path("/")):
             return "blocked", f"drive not connected ({target})"
+        if os.statvfs(anchor).f_flag & os.ST_RDONLY:
+            return "blocked", f"the disk is read-only ({target})"
         if pkg.kind == "update" and not all(self._will_exist(target, rel) for rel in self._prerequisites(pkg)):
             return "blocked", "the product it updates is not installed"
         wanted = pkg.components.get(pkg.primary)
@@ -846,23 +853,38 @@ def space_problems(todo):
     return problems
 
 
-def needs_root(todo):
+def folders_written(pkg):
+    """The existing folders that installing pkg creates, replaces or removes things in."""
+    target = pkg.target
+    paths = {target / rel for rel in pkg.purge_dirs}
+    paths |= {(target / op.rel).parent for op in pkg.ops
+              if not (op.shared_header and (target / op.rel).exists())}
+    paths |= {p for p in [target, *(target / rel for rel in pkg.dirs)] if not p.exists()}
+    return {nearest_existing(p) for p in paths}
+
+
+def admin_steps(todo):
+    """The steps that need administrator rights; everything else is installed as you.
+
+    Those are software installers, and products whose content folder (or a
+    part of it) you cannot write to, such as Toontrack's default folders in
+    /Library/Application Support. A content folder you own, for example on an
+    external disk, needs no password. A product's install and its updates
+    stay together, so they keep their order.
+    """
     if os.geteuid() == 0:
-        return False
-    for item in todo:
-        if isinstance(item, SoftwarePkg):
-            return True
-        dirs = {item.target} | {item.target / rel for rel in item.dirs}
-        dirs |= {(item.target / op.rel).parent for op in item.ops}
-        if not all(os.access(nearest_existing(d), os.W_OK) for d in dirs):
-            return True
-    return False
+        return []  # started with sudo: everything already runs as administrator
+    admin = {i for i in todo if isinstance(i, SoftwarePkg)
+             or not all(os.access(folder, os.W_OK) for folder in folders_written(i))}
+    parts = {(i.target, c) for i in admin for c in i.components}
+    admin |= {i for i in todo if any((i.target, c) in parts for c in i.components)}
+    return [i for i in todo if i in admin]
 
 
-def fingerprint(todo):
-    """Identifies a plan, so the administrator run installs what was confirmed."""
-    text = "\n".join(f"{i.action}|{i.source}|{i.name}|{i.version}|{i.target}" for i in todo)
-    return hashlib.sha256(text.encode()).hexdigest()[:16]
+def step_id(item):
+    """Names a planned step, so the administrator run does exactly what you confirmed."""
+    text = f"{item.action}|{item.source}|{item.name}|{item.version}|{item.target}"
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def print_plan(plan, found):
@@ -1137,8 +1159,10 @@ def parse_args(argv):
     ap.add_argument("--version", action="version", version=f"ttbulk {__version__}")
     # For tests: keep content folder settings somewhere else, ignoring ~/Library.
     ap.add_argument("--prefs-dir", default=str(SHARED_PREFS), help=argparse.SUPPRESS)
-    # Set when ttbulk restarts itself as administrator: the plan that was confirmed.
+    # Used when ttbulk runs its administrator part under sudo: the steps you
+    # confirmed, and the file to report back which of them were installed.
     ap.add_argument("--confirmed", help=argparse.SUPPRESS)
+    ap.add_argument("--report", help=argparse.SUPPRESS)
     return ap.parse_args(argv)
 
 
@@ -1155,8 +1179,20 @@ def parse_targets(specs):
         line, sep, path = spec.partition("=")
         if not (sep and line and path):
             sys.exit(f"--target needs LINE=PATH, got: {spec}")
-        overrides[LINE_ALIASES.get(line.lower(), line)] = str(Path(path).expanduser())
+        overrides[LINE_ALIASES.get(line.lower(), line)] = str(Path(path).expanduser().absolute())
     return overrides
+
+
+def print_rights(todo, admin):
+    if os.geteuid() == 0:
+        return
+    if not admin:
+        print("\nNo administrator password needed: everything is installed as you.")
+        return
+    where = sorted({"software installers" if isinstance(i, SoftwarePkg) else str(i.target) for i in admin})
+    print(f"\nNeeds administrator rights, so macOS will ask for your password: {', '.join(where)}.")
+    if len(admin) < len(todo):
+        print("Everything else is installed as you.")
 
 
 def confirm(todo):
@@ -1168,9 +1204,68 @@ def confirm(todo):
     return answer.strip().lower() in ("y", "yes")
 
 
+def run_as_admin(steps, args, downloads, settings, overrides):
+    """Install steps in a second ttbulk run under sudo; return [(step, succeeded)]."""
+    print(f"\nInstalling {len(steps)} item(s) as administrator.")
+    fd, report = tempfile.mkstemp(prefix="ttbulk-", suffix=".json")
+    os.close(fd)
+    cmd = ["sudo", sys.executable, os.path.abspath(__file__),
+           "--downloads", str(downloads.absolute()), "--prefs-dir", str(settings.prefs_dir.absolute()),
+           "--confirmed", ",".join(step_id(i) for i in steps), "--report", report]
+    cmd += [f"--target={line}={path}" for line, path in overrides.items()]
+    if args.force:
+        cmd.append("--force")
+    sys.stdout.flush()  # keep the order right when output goes to a file or pipe
+    try:
+        child = subprocess.Popen(cmd)
+        interrupted = False
+        while child.returncode is None:
+            try:
+                child.wait()
+            except KeyboardInterrupt:
+                interrupted = True  # the same Ctrl-C reached the administrator run; let it stop cleanly
+        if interrupted:
+            raise KeyboardInterrupt
+        text = Path(report).read_text()  # stays empty when that run never got to installing
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(report)
+    if not text:
+        print("    The administrator part did not run, so those item(s) were not installed.")
+    installed = set(json.loads(text or "[]"))
+    return [(i, step_id(i) in installed) for i in steps]
+
+
+def install_confirmed(todo, wanted, report, settings):
+    """The administrator part of a run: install exactly the steps you confirmed."""
+    steps = [i for i in todo if step_id(i) in wanted]
+    if {step_id(i) for i in steps} != set(wanted):
+        sys.exit("The downloads changed since you confirmed; run ttbulk again.")
+    results = Installer(settings).run(steps)
+    if report:
+        Path(report).write_text(json.dumps([step_id(i) for i, ok in results if ok]))
+    return 0 if all(ok for _, ok in results) else 1
+
+
+def finish(plan, results, trash):
+    ok = [i for i, good in results if good]
+    failed = [i for i, good in results if not good]
+    if results:
+        print(f"\nFinished: {len(ok)} installed, {len(failed)} failed.")
+        print("Open Product Manager to see whether new updates are now offered;"
+              " download them and run ttbulk again.")
+    if trash:
+        failed_sources = {i.source for i in failed}
+        done = [i.source for i in plan if i.action == "skip"] + [i.source for i in ok]
+        done = [s for s in dict.fromkeys(done) if s not in failed_sources and s.exists()]
+        if done:
+            print("\nMoved to the Trash:")
+            move_to_trash(done)
+    return 1 if failed else 0
+
+
 def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    args = parse_args(argv)
+    args = parse_args(sys.argv[1:] if argv is None else argv)
     if sys.platform != "darwin":
         sys.exit("ttbulk only runs on macOS.")
     # Closing the Terminal window or a kill should still clean up after itself.
@@ -1181,61 +1276,51 @@ def main(argv=None):
     if not downloads.is_dir():
         sys.exit(f"Download folder not found: {downloads}")
     settings = Settings(Path(args.prefs_dir).expanduser())
-    elevated = args.confirmed is not None
+    overrides = parse_targets(args.target)
+    admin_part = args.confirmed is not None  # this is the sudo run that ttbulk started
+    if os.geteuid() == 0 and not admin_part:
+        print("Tip: ttbulk does not need sudo. Run it as yourself, and it asks for "
+              "administrator rights only for what needs them.")
     mounter = Mounter(verify=args.verify)
-    plan, todo, results, restart_as_admin = [], [], [], False
+    plan, results = [], []
     try:
-        if not elevated:
+        if not admin_part:
             print(f"Toontrack downloads: {downloads}")
-        found = scan(downloads, mounter, quiet=elevated)
-        plan = Planner(settings, parse_targets(args.target), args.force).plan(found.packages, found.software)
+        found = scan(downloads, mounter, quiet=admin_part)
+        plan = Planner(settings, overrides, args.force).plan(found.packages, found.software)
         todo = [i for i in plan if i.action in ("install", "update")]
-        if elevated:
-            if fingerprint(todo) != args.confirmed:
-                sys.exit("The downloads changed after you confirmed. Run ttbulk again.")
-            print(f"Running as administrator: {len(todo)} item(s) to install.")
-        else:
-            print_plan(plan, found)
-
+        if admin_part:
+            return install_confirmed(todo, args.confirmed.split(","), args.report, settings)
+        print_plan(plan, found)
+        admin = admin_steps(todo)
         if not todo:
             print("\nNothing to install.")
-        elif args.dry_run:
-            print("\nDry run: nothing was changed.")
         else:
-            problems = space_problems(todo)
-            if problems:
-                sys.exit("\nNot enough free disk space:\n  " + "\n  ".join(problems))
-            if not (elevated or args.yes or confirm(todo)):
-                print("Cancelled.")
-                return 0
-            restart_as_admin = needs_root(todo)
-            if not restart_as_admin:
-                results = Installer(settings).run(todo)
+            print_rights(todo, admin)
+            if args.dry_run:
+                print("\nDry run: nothing was changed.")
+            else:
+                problems = space_problems(todo)
+                if problems:
+                    sys.exit("\nNot enough free disk space:\n  " + "\n  ".join(problems))
+                if not (args.yes or confirm(todo)):
+                    print("Cancelled.")
+                    return 0
+                # The administrator part goes first, so the password prompt comes now
+                # rather than after a long copy.
+                if admin:
+                    results += run_as_admin(admin, args, downloads, settings, overrides)
+                mine = [i for i in todo if i not in admin]
+                if mine:
+                    if admin:
+                        print(f"\nInstalling {len(mine)} item(s) as you.")
+                    results += Installer(settings).run(mine)
     except KeyboardInterrupt:
         print("\nInterrupted. No file was left half-copied; run ttbulk again to finish.")
         return 130
     finally:
         mounter.close()
-
-    if restart_as_admin:
-        print("\nInstalling there needs administrator rights; macOS will ask for your password.")
-        os.execvp("sudo", ["sudo", sys.executable, os.path.abspath(__file__), *argv,
-                           "--downloads", str(downloads), "--confirmed", fingerprint(todo)])
-
-    ok = [i for i, good in results if good]
-    failed = [i for i, good in results if not good]
-    if results:
-        print(f"\nFinished: {len(ok)} installed, {len(failed)} failed.")
-        print("Open Product Manager to see whether new updates are now offered;"
-              " download them and run ttbulk again.")
-    if args.trash_installed and not args.dry_run:
-        failed_sources = {i.source for i in failed}
-        done = [i.source for i in plan if i.action == "skip"] + [i.source for i in ok]
-        done = [s for s in dict.fromkeys(done) if s not in failed_sources and s.exists()]
-        if done:
-            print("\nMoved to the Trash:")
-            move_to_trash(done)
-    return 1 if failed else 0
+    return finish(plan, results, trash=args.trash_installed and not args.dry_run)
 
 
 if __name__ == "__main__":
